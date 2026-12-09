@@ -1,15 +1,19 @@
 ;;; Copyright (C) 2026 Mark Watson <markw@markwatson.com>
 ;;; MIT License
 ;;;
-;;; JAZ.lisp -- the simplest possible Common Lisp take on the Python JAZ
-;;; library: call an LLM with named inputs and get back a value of a declared
-;;; Lisp type.
+;;; JAZ.lisp -- the simplest possible Common Lisp version of the Python JAZ
+;;; agent framework (https://github.com/jaz-lang/jaz, https://jaz-lang.ai).
 ;;;
 ;;;   Python:  invoke(ReturnType(int), task="Calculate the factorial of 10")
 ;;;   Lisp:    (jaz:invoke 'integer :task "Calculate the factorial of 10")
 ;;;
-;;; Supported return types:
-;;;   integer, number (or float/real), string, boolean, (list <type>)
+;;; As in JAZ, the LLM's reply IS code: the LLM writes Common Lisp, JAZ
+;;; evaluates it in a REPL where the inputs are bound as variables, shows the
+;;; LLM what it printed (or the error), and loops until the code does a
+;;; top-level (return value) of the declared type.
+;;;
+;;; WARNING: INVOKE evaluates LLM-generated code in your Lisp process. There
+;;; is no sandbox; use it only with tasks and models you trust.
 ;;;
 ;;; Uses Fireworks AI (OpenAI-compatible chat endpoint); the API key is read
 ;;; from the FIREWORKS_API_KEY environment variable. The Fireworks HTTP and
@@ -20,7 +24,8 @@
 
 (defpackage #:jaz
   (:use #:cl)
-  (:export #:invoke #:*model* #:llm #:jaz-error))
+  (:export #:invoke #:chat #:llm #:jaz-error
+           #:*model* #:*verbose* #:*max-iterations* #:*exec-timeout*))
 
 (in-package #:jaz)
 
@@ -203,82 +208,253 @@ The API key is passed to curl on stdin (not argv), so it never appears in ps."
        :input config :output :string :error-output :string
        :external-format :utf-8))))
 
-(defun llm (prompt &key (model *model*) (system nil) (max-tokens 4096))
-  "Send PROMPT to a Fireworks chat model and return the reply text."
+
+(defun chat (messages &key (model *model*) (max-tokens 4096))
+  "Send MESSAGES, a list of (role . content) pairs with role one of
+\"system\", \"user\" or \"assistant\", to a Fireworks chat model.
+Returns the reply text."
   (let ((key (uiop:getenv "FIREWORKS_API_KEY")))
     (unless (and key (plusp (length key)))
       (jaz-error "Set the FIREWORKS_API_KEY environment variable"))
     (let* ((payload `(("model" . ,model)
                       ("max_tokens" . ,max-tokens)
                       ("temperature" . 0)
-                      ("messages" .
-                       (,@(when system `((("role" . "system") ("content" . ,system))))
-                        (("role" . "user") ("content" . ,prompt))))))
+                      ("messages" . ,(loop for (role . content) in messages
+                                           collect `(("role" . ,role)
+                                                     ("content" . ,content))))))
            (json (json-decode (%https-post *fireworks-url* key (json-encode payload)))))
       (when (aget json "error")
         (jaz-error "Fireworks API error: ~A" (json-encode (aget json "error"))))
-      (aget (aget (first (aget json "choices")) "message") "content"))))
+      (or (aget (aget (first (aget json "choices")) "message") "content") ""))))
+
+(defun llm (prompt &key (model *model*) system)
+  "One-shot convenience: send PROMPT (with an optional SYSTEM prompt) and
+return the reply text."
+  (chat (append (when system (list (cons "system" system)))
+                (list (cons "user" prompt)))
+        :model model))
 
 ;;; ------------------------------------------------------------------
-;;; Typed invoke
+;;; The agent loop: like Python JAZ, the LLM's reply IS code. JAZ runs
+;;; it in a REPL, shows the LLM what it printed (or the error), and loops
+;;; until the code performs a top-level (return value) of the declared type.
 ;;; ------------------------------------------------------------------
 
-(defun type-description (type)
-  "Describe a Lisp return TYPE as a JSON type for the prompt."
-  (cond ((eq type 'integer) "an integer")
-        ((member type '(number float real double-float single-float)) "a number")
-        ((eq type 'string) "a string")
-        ((eq type 'boolean) "a boolean (true or false)")
-        ((and (consp type) (eq (first type) 'list))
-         (format nil "a JSON array where every element is ~A"
-                 (type-description (second type))))
-        (t (jaz-error "Unsupported return type ~S" type))))
+(defvar *verbose* nil
+  "When true, print each step's generated code and REPL output.")
 
-(defun coerce-result (value type)
-  "Check (and lightly coerce) the decoded JSON VALUE against TYPE."
-  (flet ((bad () (jaz-error "LLM returned ~S, which is not of type ~S" value type)))
-    (cond ((eq type 'integer)
-           (cond ((integerp value) value)
-                 ((and (floatp value) (= value (round value))) (round value))
-                 (t (bad))))
-          ((member type '(number real)) (if (realp value) value (bad)))
-          ((member type '(float double-float single-float))
-           (if (realp value) (coerce value type) (bad)))
-          ((eq type 'string) (if (stringp value) value (bad)))
-          ((eq type 'boolean) (if (member value '(t nil)) value (bad)))
-          ((and (consp type) (eq (first type) 'list))
-           (if (listp value)
-               (mapcar (lambda (v) (coerce-result v (second type))) value)
-               (bad)))
-          (t (bad)))))
+(defvar *max-iterations* 10
+  "Maximum number of LLM turns (REPL steps) per INVOKE.")
 
-(defun extract-json-object (text)
-  "Pull the {\"result\": ...} object out of TEXT, ignoring any surrounding
-chatter, <think> blocks or ``` fences."
-  (let* ((key (or (search "\"result\"" text :from-end t)
-                  (jaz-error "No \"result\" in LLM reply: ~S" text)))
-         (start (position #\{ text :end key :from-end t))
-         (end (position #\} text :from-end t)))
-    (unless (and start end (< start end))
-      (jaz-error "No JSON object in LLM reply: ~S" text))
-    (subseq text start (1+ end))))
+(defvar *exec-timeout* 60
+  "Seconds each step's code may run (SBCL only; NIL for no limit).")
 
-(defun invoke (return-type &rest inputs &key (model *model*) &allow-other-keys)
-  "Ask the LLM to perform a task described by keyword INPUTS and return a
-value of RETURN-TYPE, e.g. (invoke 'integer :task \"Calculate 10!\").
-Every keyword except :MODEL is passed to the LLM as a named input."
+(defvar *max-output-length* 20000
+  "REPL output longer than this is truncated before it is sent to the LLM.")
+
+;; Adapted from JAZ's system_prompt / python_repl_description templates.
+(defparameter *system-prompt*
+  "You are in a multiturn REPL session.
+
+<response_format>
+- Respond with ONLY Common Lisp code. Your entire response will be sent verbatim to the REPL and evaluated, form by form.
+  Anything in your response that is not valid Common Lisp is a read error.
+  - All natural language prose MUST be written as ; comments in your code.
+  - Do NOT wrap your code in markdown fences or XML tags.
+- Write a brief plan for your next step in comments on the first few lines of your response:
+
+    ;; <brief plan for next step>
+    code-for-next-step
+</response_format>
+
+<repl_spec>
+## Common Lisp REPL specification
+
+- Your response should contain Common Lisp code (SBCL). Your code is read in a fresh package that uses COMMON-LISP.
+- After the REPL evaluates your code, everything printed (to *standard-output* or *error-output*), plus the value of the last form or any error, will be shown to you in the next iteration. It is NOT shown to the caller.
+- Printed output will be truncated if it is too large.
+- The REPL state persists: define variables with DEFPARAMETER and functions with DEFUN and they will be available in future iterations.
+- Your code is executed under a timeout of ~A seconds.
+- A top-level `(return <value>)` delivers the final result to your caller and ends the REPL session. Only do this once no next step remains and there is nothing left for you to do.
+  Do NOT print and return in the same REPL iteration - printing is for observing intermediate output
+  to decide your next step, whereas returning is what you do only when no next step remains.
+- If what you were asked is impossible, signal an error explaining why with a top-level
+  `(error \"<reason why it is impossible>\")`. A top-level ERROR form immediately ends the REPL session.
+- Do NOT read or write files, run programs, or access the network.
+
+## Determine the workflow type
+
+The very first user message contains the prompt from your caller. Before writing the code for
+your first REPL iteration, determine the most appropriate workflow for responding to it.
+
+- If responding to it can be done with just a direct answer, then hard-code your response:
+
+    (return <hard-coded response>)
+
+- If responding to it can be done with direct computation, then write a program:
+
+    <program computing the result>
+    (return <computed result>)
+
+- Otherwise use a multi-step workflow: take small, incremental steps, print intermediate output
+  to inform the next step, and return only after the very last step.
+</repl_spec>")
+
+(defun %type-label (value)
+  "A short type name for VALUE, as shown to the LLM in <name type=\"...\">."
+  (typecase value
+    (string "string") (integer "integer") (float "float") (ratio "ratio")
+    (null "null") (cons "list") (vector "vector") (hash-table "hash-table")
+    (symbol "symbol") (function "function")
+    (t (string-downcase (princ-to-string (class-name (class-of value)))))))
+
+(defun %truncate (string max)
+  (if (and max (> (length string) max))
+      (format nil "~A~%[...~D characters omitted...]~%~A"
+              (subseq string 0 (floor max 2))
+              (- (length string) max)
+              (subseq string (- (length string) (floor max 2))))
+      string))
+
+(defun %user-prompt (inputs)
+  "One <name type=\"...\">value</name> block per input, then a sentence
+naming the REPL variables (adapted from JAZ's user_prompt template)."
+  (with-output-to-string (s)
+    (loop for (name . value) in inputs
+          do (format s "<~(~A~) type=\"~A\">~%~A~%</~:*~:*~:*~(~A~)>~%~%"
+                     name (%type-label value)
+                     (if (stringp value) value (prin1-to-string value))))
+    (when inputs
+      (format s "The input variable~P ~{`~(~A~)`~^, ~} ~:[is~;are~] available in your REPL ~
+                 with descriptions given above."
+              (length inputs) (mapcar #'car inputs) (cdr inputs)))))
+
+(defun %strip-fences (code)
+  "Remove <think> blocks and markdown fences that some models add anyway."
+  (let ((end (search "</think>" code)))
+    (when end (setf code (subseq code (+ end (length "</think>"))))))
+  (with-output-to-string (out)
+    (with-input-from-string (in code)
+      (loop for line = (read-line in nil)
+            while line
+            unless (and (>= (length (string-left-trim " " line)) 3)
+                        (string= "```" (string-left-trim " " line) :end2 3))
+              do (write-line line out)))))
+
+(defun %type-ok-p (value type)
+  "TYPEP, extended with (list <type>) meaning a list whose elements are all <type>."
+  (if (and (consp type) (eq (first type) 'list))
+      (and (listp value) (every (lambda (v) (%type-ok-p v (second type))) value))
+      (typep value type)))
+
+(defun %with-timeout (thunk)
+  #+sbcl (if *exec-timeout*
+             (sb-ext:with-timeout *exec-timeout* (funcall thunk))
+             (funcall thunk))
+  #-sbcl (funcall thunk))
+
+(defun %run-step (code package)
+  "Read and evaluate CODE form by form in PACKAGE, like a REPL.
+Returns four values: RETURNED-P, the returned value, the REPL output text
+to show the LLM (what was printed, plus the last value or the error), and
+the message of a top-level (error ...) form, which means the agent gave up."
+  (let ((marker (make-symbol "COMPLETED"))
+        (returned-p nil) (result nil) (last-values :none) (aborted nil))
+    (let ((output
+            (with-output-to-string (out)
+              (let ((*standard-output* out) (*error-output* out) (*trace-output* out)
+                    (*package* package) (*read-eval* nil))
+                (handler-case
+                    (%with-timeout
+                     (lambda ()
+                       (with-input-from-string (in code)
+                         (loop for form = (read in nil in)
+                               until (eq form in)
+                               do (when (and (consp form) (eq (first form) 'error))
+                                    ;; like JAZ's top-level `raise`: give up now
+                                    (setf aborted
+                                          (handler-case (progn (eval form) "error")
+                                            (error (e) (princ-to-string e))))
+                                    (return))
+                                  ;; Wrap each form in (BLOCK NIL ...) so a top-level
+                                  ;; (return x) exits with x. Normal completion yields
+                                  ;; (marker . values) instead.
+                                  (let ((v (eval `(block nil
+                                                    (cons ',marker
+                                                          (multiple-value-list ,form))))))
+                                    (if (and (consp v) (eq (car v) marker))
+                                        (setf last-values (cdr v))
+                                        (progn (setf returned-p t result v)
+                                               (return))))))))
+                  #+sbcl
+                  (sb-ext:timeout ()
+                    (format out "~&Error: the code timed out after ~A seconds~%"
+                            *exec-timeout*))
+                  (error (e)
+                    (format out "~&Error (~(~S~)): ~A~%" (type-of e) e)))))))
+      ;; like a Lisp REPL, also show the value(s) of the last form evaluated
+      (when (and (not returned-p) (listp last-values))
+        (setf output (format nil "~A~:[~;~%~]=> ~{~S~^, ~}"
+                             output (string/= output "") last-values)))
+      (values returned-p
+              result
+              (%truncate (if (string= output "") "(no output)" output)
+                         *max-output-length*)
+              aborted))))
+
+(defun invoke (return-type &rest inputs
+               &key (model *model*) (max-iterations *max-iterations*)
+               &allow-other-keys)
+  "Run a JAZ-style agent: the LLM writes Common Lisp code that is evaluated
+in a REPL, sees what it printed, and repeats until its code does a top-level
+(return value) whose value is of RETURN-TYPE (any Lisp type specifier, plus
+(list <type>) for a list whose elements are all <type>).
+
+Every keyword argument except :MODEL and :MAX-ITERATIONS is an input: it is
+described to the LLM and bound as a variable of the same name in the REPL.
+
+  (invoke 'integer :task \"Calculate the factorial of 10\")           ; => 3628800
+  (invoke 'list :task \"Double each number in the list\"
+                :numbers '(1 2 3 4 5))                               ; => (2 4 6 8 10)
+
+WARNING: this evaluates LLM-generated code in your Lisp process."
   (let* ((inputs (loop for (k v) on inputs by #'cddr
-                       unless (eq k :model) collect (cons k v)))
-         (prompt
-           (with-output-to-string (s)
-             (format s "Inputs:~%")
-             (loop for (k . v) in inputs
-                   do (format s "  ~(~A~): ~A~%" k v))
-             (format s "~%Perform the task described by the inputs. Respond with ONLY ~
-                        a JSON object of the form {\"result\": <value>} where <value> ~
-                        is ~A. No explanation, no markdown."
-                     (type-description return-type))))
-         (reply (llm prompt :model model
-                            :system "You are a precise function. You always reply with a single JSON object and nothing else.")))
-    (coerce-result (aget (json-decode (extract-json-object reply)) "result")
-                   return-type)))
+                       unless (member k '(:model :max-iterations))
+                         collect (cons k v)))
+         (package (make-package (symbol-name (gensym "JAZ-REPL-")) :use '(:cl)))
+         (messages
+           (list (cons "system" (format nil *system-prompt* *exec-timeout*))
+                 (cons "user" (%user-prompt inputs))
+                 (cons "user" (format nil "<return_type>~%~%~(~S~)~%~%</return_type>"
+                                      return-type)))))
+    ;; bind each input as a global (special) variable in the REPL package
+    (loop for (k . v) in inputs
+          for sym = (intern (symbol-name k) package)
+          do (proclaim `(special ,sym))
+             (setf (symbol-value sym) v))
+    (unwind-protect
+         (loop for iteration from 1 to max-iterations
+               do (let ((code (%strip-fences (chat messages :model model))))
+                    (when *verbose*
+                      (format t "~&--- step ~D: code ---~%~A~&" iteration code))
+                    (multiple-value-bind (returned-p value output aborted)
+                        (%run-step code package)
+                      (when aborted
+                        (jaz-error "The agent gave up: ~A" aborted))
+                      (let ((feedback
+                              (cond ((not returned-p) output)
+                                    ((%type-ok-p value return-type) (return value))
+                                    ;; like JAZ's ReturnType hook: report and continue
+                                    (t (format nil "~:[~A~&~;~*~]Error: Expected to return ~
+                                                    object of type ~(~S~). Got object of ~
+                                                    type ~(~S~) instead: ~S"
+                                               (string= output "(no output)") output
+                                               return-type (type-of value) value)))))
+                        (when *verbose*
+                          (format t "--- step ~D: output ---~%~A~%" iteration feedback))
+                        (setf messages (append messages
+                                               (list (cons "assistant" code)
+                                                     (cons "user" feedback)))))))
+               finally (jaz-error "No result of type ~S after ~D iterations"
+                                  return-type max-iterations))
+      (delete-package package))))

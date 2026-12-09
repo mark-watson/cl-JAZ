@@ -1,15 +1,29 @@
-# cl-JAZ — a minimal Common Lisp take on JAZ
+# cl-JAZ — a minimal Common Lisp version of JAZ
 
-`JAZ.lisp` is a very small Common Lisp library inspired by the Python
-**JAZ** library ([jaz-lang.ai](https://jaz-lang.ai),
-[quick start](https://jaz-lang.ai/docs/getting-started/quick-start/)). Credit
-for the idea and the API design goes to the authors of the original Python
-JAZ library; this is an independent, much simpler re-implementation of its
-core idea, not a port of its code.
+`JAZ.lisp` is a small, single-file Common Lisp version of the Python
+**JAZ** agent framework:
 
-The idea: call an LLM like an ordinary function. You describe the task with
-named inputs and **declare the return type**, and you get back a real value of
-that type rather than free-form text.
+- Code: [github.com/jaz-lang/jaz](https://github.com/jaz-lang/jaz)
+- Docs: [jaz-lang.ai](https://jaz-lang.ai)
+- Paper: Zhening Li, Joshua Liu, Mateja Vukelic, Nicole Shen, Supriya Lall,
+  Amitayush Thakur, Alex Zhang, Omar Khattab, Jonathan Light and Armando
+  Solar-Lezama, *Harness as a Language: A Minimalist Agent Framework With
+  Maximal Expressivity*, [arXiv:2609.26891](https://arxiv.org/abs/2609.26891) (2026).
+
+All credit for the design goes to the JAZ authors. This is an independent
+re-implementation of JAZ's core `invoke` loop in Lisp, not a port of its code.
+Its prompts are adapted from JAZ's prompt templates, with Python replaced by
+Common Lisp. If you use the ideas, please cite their paper.
+
+The Fireworks AI request code and the small self-contained JSON
+encoder/decoder are adapted from Mark Watson's `litelm` library
+(`loving-common-lisp/src/litelm`).
+
+## The idea
+
+In JAZ, the LLM's reply **is code**. `invoke` puts the LLM in a REPL session:
+the LLM writes code, JAZ runs it and shows the LLM what it printed (or the
+error), and this repeats until the code returns a value of the declared type.
 
 Python JAZ:
 
@@ -27,13 +41,29 @@ Common Lisp, with this library:
 (jaz:invoke 'integer :task "Calculate the factorial of 10")   ; => 3628800
 ```
 
-The Fireworks AI request code and the small self-contained JSON
-encoder/decoder are adapted from Mark Watson's `litelm` library
-(`loving-common-lisp/src/litelm`).
+With `jaz:*verbose*` set to `t` you can watch the agent work. Here the LLM
+solved the task in one step, with Lisp code that JAZ evaluated:
+
+```
+--- step 1: code ---
+;; Calculate 10! directly and return the integer result.
+(return (loop for i from 1 to 10 for acc = 1 then (* acc i) finally (return acc)))
+factorial of 10: 3628800
+```
+
+## Safety warning
+
+`invoke` **evaluates LLM-generated code in your Lisp process**, with your
+user's permissions. The prompt tells the LLM not to touch files, programs or
+the network, and `#.` read-time evaluation is disabled, but none of that is
+a sandbox: the generated code can do anything your Lisp can. Python JAZ adds
+import and file-path guards, but its README also says these are "rules
+inside one process, not an operating-system sandbox". Use this only with
+tasks and models you trust, ideally in a container or VM.
 
 ## Requirements
 
-- SBCL (or another Common Lisp with ASDF/UIOP)
+- SBCL (other Lisps work, but the per-step timeout is SBCL-only)
 - The `curl` command (used for HTTPS)
 - A [Fireworks AI](https://fireworks.ai) API key in the environment:
 
@@ -52,106 +82,117 @@ the process list.
 sbcl --non-interactive --load examples.lisp
 ```
 
-Add `--no-userinit` to skip your `~/.sbclrc`. Expected output:
+Expected output (the LLM's code for the first example will vary):
 
 ```
+--- step 1: code ---
+;; Calculate 10! directly and return the integer result.
+(return (loop for i from 1 to 10 for acc = 1 then (* acc i) finally (return acc)))
 factorial of 10: 3628800
+
+doubled: (2 4 6 8 10)
 sum: 5555
 capital: "Paris"
 is prime: T
-pi: 3.14159d0
-colors: ("red" "blue" "yellow")
 primes: (2 3 5 7 11 13 17 19)
-OK - caught JAZ-ERROR as intended: Unsupported return type BANANA
+word lengths: (("the" . 3) ("quick" . 5) ("brown" . 5) ("fox" . 3))
+OK - caught JAZ-ERROR as intended: The agent gave up: This task is impossible: ...
 ```
 
 The last line is a deliberate demo of error handling, not a failure.
 
 ## API
 
-### `(jaz:invoke return-type &rest inputs &key model)`
+### `(jaz:invoke return-type &rest inputs &key model max-iterations)`
 
-Sends the keyword INPUTS to the LLM as named inputs, asks it to perform the
-task they describe, and returns a value of RETURN-TYPE. Every keyword except
-`:model` becomes an input, so you can pass as many as you like:
+Runs the agent loop and returns a value of RETURN-TYPE.
 
-```lisp
-(jaz:invoke 'integer :task "Add the two numbers" :a 1234 :b 4321)  ; => 5555
-(jaz:invoke 'string  :task "What is the capital of the country?"
-                     :country "France")                            ; => "Paris"
-```
+- **RETURN-TYPE** is any Lisp type specifier (`integer`, `string`, `list`,
+  `(integer 0 100)`, `(or null string)`, ...), checked with `typep`. As an
+  extension, `(list <type>)` means a list whose elements are all `<type>`,
+  e.g. `(list integer)` or `(list (cons string integer))`.
+- **INPUTS**: every keyword argument except `:model` and `:max-iterations` is
+  an input, as in JAZ. Each one is shown to the LLM and **bound as a variable
+  of the same name** in the REPL, so the generated code can use it directly:
 
-Supported return types:
+  ```lisp
+  ;; Python: invoke(ReturnType(list), task="Double each number in the list",
+  ;;                numbers=[1, 2, 3, 4, 5])
+  (jaz:invoke 'list :task "Double each number in the list"
+                    :numbers '(1 2 3 4 5))                  ; => (2 4 6 8 10)
+  ```
 
-| Lisp type | Result |
-|---|---|
-| `integer` | an integer |
-| `number`, `real` | any real number |
-| `float`, `double-float`, `single-float` | coerced to that float type |
-| `string` | a string |
-| `boolean` | `t` or `nil` |
-| `(list <type>)` | a list whose elements are all `<type>`, e.g. `(list string)` |
+  Avoid input names that are Common Lisp symbols (`:list`, `:count`, ...),
+  since the REPL package uses `COMMON-LISP`.
 
-### `(jaz:llm prompt &key model system max-tokens)`
+### Settings
 
-A plain chat-completion call that returns the reply text. `invoke` is built on
-top of it.
+| Variable | Default | Meaning |
+|---|---|---|
+| `jaz:*model*` | `"accounts/fireworks/models/deepseek-v4p1-flash"` | Fireworks model (or pass `:model`) |
+| `jaz:*verbose*` | `nil` | Print each step's code and REPL output |
+| `jaz:*max-iterations*` | `10` | Maximum LLM turns per `invoke` (or pass `:max-iterations`) |
+| `jaz:*exec-timeout*` | `60` | Seconds each step's code may run (SBCL; `nil` = no limit) |
 
-### `jaz:*model*`
+### `(jaz:chat messages &key model)` and `(jaz:llm prompt &key model system)`
 
-The Fireworks model to use. The default is
-`"accounts/fireworks/models/deepseek-v4p1-flash"`. Change it globally with
-`setf`, or for one call with `:model`:
-
-```lisp
-(setf jaz:*model* "accounts/fireworks/models/kimi-k3")
-(jaz:invoke 'integer :task "2 + 2" :model "accounts/fireworks/models/glm-5p3")
-```
+Plain chat-completion calls that return the reply text. `chat` takes a list
+of `("role" . "content")` pairs; `llm` is a one-shot convenience wrapper.
 
 ### `jaz:jaz-error`
 
-Signaled for a missing API key, a Fireworks API error, an unsupported return
-type, a reply that has no JSON result, or a result of the wrong type:
+Signaled when the API key is missing, Fireworks returns an error, the agent
+gives up with a top-level `(error ...)`, or no valid result arrives within
+`max-iterations`:
 
 ```lisp
-(handler-case (jaz:invoke 'banana :task "anything")
+(handler-case (jaz:invoke 'integer :task "...")
   (jaz:jaz-error (e) (format t "caught: ~A~%" e)))
 ```
 
 ## How it works
 
-1. `invoke` turns the keyword inputs into a prompt like:
-
-   ```
-   Inputs:
-     task: Calculate the factorial of 10
-
-   Perform the task described by the inputs. Respond with ONLY a JSON object
-   of the form {"result": <value>} where <value> is an integer. ...
-   ```
-
-   The phrase describing `<value>` comes from the declared return type.
-2. `llm` sends the prompt to the Fireworks OpenAI-compatible chat endpoint
-   (`https://api.fireworks.ai/inference/v1/chat/completions`) with temperature 0.
-3. `invoke` pulls the `{"result": ...}` object out of the reply, ignoring any
-   extra text, `<think>` blocks or Markdown code fences around it.
-4. The value is decoded, checked against the return type (and lightly coerced,
-   e.g. `10.0` to `10` for `integer`), and returned as a plain Lisp value.
+1. **Prompt.** `invoke` sends three messages, following JAZ's templates:
+   - a system prompt saying the LLM is in a multi-turn Common Lisp REPL, must
+     reply with only code (prose as `;` comments), and finishes with a
+     top-level `(return value)`;
+   - one block per input, e.g. `<task type="string">...</task>`, and a sentence
+     naming the REPL variables;
+   - a `<return_type>` block with the declared type.
+2. **REPL.** Each input is bound as a special variable in a fresh package
+   that uses `COMMON-LISP`. The LLM's reply (with any stray markdown fences or
+   `<think>` blocks removed) is read and evaluated one form at a time, with
+   `*read-eval*` off and a per-step timeout.
+3. **Return.** Each top-level form is evaluated inside `(block nil ...)`, so a
+   top-level `(return value)` delivers the result, just like `return` in JAZ.
+   A `return` inside a `loop` or `dolist` keeps its normal Lisp meaning.
+4. **Feedback.** If the code doesn't return, everything it printed, plus the
+   last form's value (as a Lisp REPL shows it) or the error and any compiler
+   warnings, goes back to the LLM as the next message, and the loop continues.
+5. **Type check.** Like JAZ's `ReturnType` hook, a returned value of the wrong
+   type isn't accepted. The LLM is told "Expected to return object of type ...
+   Got object of type ... instead" and gets another turn.
+6. **Giving up.** A top-level `(error "reason")` ends the session at once,
+   like a top-level `raise` in JAZ, and `invoke` signals `jaz:jaz-error`.
+7. The REPL package is deleted when `invoke` finishes.
 
 ## Files
 
 | File | Contents |
 |---|---|
-| `JAZ.lisp` | The library: JSON encoder/decoder, Fireworks call, typed `invoke` |
-| `examples.lisp` | Runnable examples for each supported return type plus error handling |
+| `JAZ.lisp` | The library: JSON, Fireworks call, the REPL step and the `invoke` agent loop |
+| `examples.lisp` | Runnable examples, including a verbose run and error handling |
 | `README.md` | This file |
 
-## Limitations
+## Not included
 
-This is intentionally minimal. It covers only the typed-return `invoke` idea
-from Python JAZ. It does not implement the rest of that library's features,
-and it uses only Fireworks AI as the LLM provider.
+This covers only JAZ's core `invoke` loop. It doesn't implement JAZ's
+other features: hooks (budgets, logging, tracing, validators), recursive
+sub-invokes, passing Lisp functions as tools with their docstrings rendered
+in the prompt, `jaz.scope`, async `ainvoke`, the interactive `jaz` console,
+or providers other than Fireworks AI.
 
 ## License
 
-MIT — Copyright (C) 2026 Mark Watson
+MIT — Copyright (C) 2026 Mark Watson. JAZ itself is a separate project with
+its own license; see its repository.
